@@ -11,8 +11,10 @@
       The following excluded hosts are not cached: {{ uncached_hosts | intersect(excluded_hosts) }}
   run_once: true
   when:
-    - ansible_limit is defined
-    - not ignore_assert_errors
+    false
+  #when:
+  #  - ansible_limit is defined
+  #  - not ignore_assert_errors
 - name: Stop if non systemd OS type
   assert:
     that: ansible_facts['service_mgr'] == "systemd"

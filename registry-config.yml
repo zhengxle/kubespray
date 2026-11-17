@@ -1,0 +1,40 @@
+- name: Distribute containerd insecure registry config
+  hosts: k8s_cluster  # 替换为你的实际主机组
+  become: yes
+  vars:
+    registry_host: "10.233.66.2:5000"
+    certs_d_path: "/etc/containerd/certs.d"
+
+  tasks:
+    - name: Ensure certs.d directory exists for registry
+      file:
+        path: "{{ certs_d_path }}/{{ registry_host }}"
+        state: directory
+        mode: '0755'
+
+    - name: Deploy corrected hosts.toml
+      copy:
+        dest: "{{ certs_d_path }}/{{ registry_host }}/hosts.toml"
+        mode: '0644'
+        content: |
+          server = "http://{{ registry_host }}"
+
+          [host."http://{{ registry_host }}"]
+            capabilities = ["pull", "resolve", "push"]
+            skip_verify = true
+      notify: Restart containerd
+
+    - name: Verify config_path is enabled in containerd config
+      lineinfile:
+        path: /etc/containerd/config.toml
+        regexp: '^\s*config_path\s*='
+        line: '  config_path = "{{ certs_d_path }}"'
+        insertafter: '\[plugins\."io\.containerd\.grpc\.v1\.cri"\.registry\]'
+        state: present
+      notify: Restart containerd
+
+  handlers:
+    - name: Restart containerd
+      systemd:
+        name: containerd
+        state: restarted

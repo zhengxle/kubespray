@@ -1,0 +1,16 @@
+- name: Configure SR-IOV on GPU Nodes
+  hosts: kube_node
+  become: yes
+  tasks:
+    - name: Detect active high-speed network interface
+      shell: |
+        ip -o link show | awk -F': ' '$2 !~ /^(lo|docker|flannel)/ {print $2}' | grep -E "ens|ibs" | head -n 1
+      register: detected_dev
+      changed_when: false
+
+    - name: Enable SR-IOV numvfs
+      shell: |
+        if [ -f /sys/class/net/{{ detected_dev.stdout }}/device/sriov_numvfs ]; then
+          echo 4 > /sys/class/net/{{ detected_dev.stdout }}/device/sriov_numvfs
+        fi
+      when: detected_dev.stdout != ""

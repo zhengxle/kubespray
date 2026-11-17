@@ -1,0 +1,114 @@
+---
+# 用途: 为 K8s 节点 / containerd / nerdctl 配置镜像加速器
+# 原理: containerd >= 1.5 的 hosts.toml (certs.d) 机制, nerdctl 与 K8s 共用
+# 运行: ansible-playbook -i inventory.ini containerd-mirrors.yml
+# 注意: 生产 K8s 节点建议先逐台灰度, 确认可正常 pull 后再全量执行
+- name: Configure containerd registry mirrors for K8s nodes
+  hosts: all
+  become: true
+
+  vars:
+    containerd_registry_mirrors:
+      - { registry: "docker.io",       mirror: "docker.m.daocloud.io" }
+      - { registry: "gcr.io",          mirror: "gcr.m.daocloud.io" }
+      - { registry: "ghcr.io",         mirror: "ghcr.m.daocloud.io" }
+      - { registry: "quay.io",         mirror: "quay.m.daocloud.io" }
+      - { registry: "registry.k8s.io", mirror: "k8s.m.daocloud.io" }
+    # 常见 containerd 安装路径, 按顺序探测
+    containerd_candidate_paths:
+      - /usr/local/bin/containerd
+      - /usr/bin/containerd
+      - /bin/containerd
+      - /opt/containerd/bin/containerd
+      - /usr/sbin/containerd
+
+  handlers:
+    - name: restart containerd
+      ansible.builtin.service:
+        name: containerd
+        state: restarted
+
+  tasks:
+    - name: Detect containerd binary
+      ansible.builtin.shell: |
+        {% for p in containerd_candidate_paths %}
+        [ -x "{{ p }}" ] && echo "{{ p }}" && exit 0
+        {% endfor %}
+        command -v containerd
+      args:
+        executable: /bin/bash
+      register: containerd_cmd
+      changed_when: false
+      failed_when: false
+
+    - name: Get containerd version
+      ansible.builtin.command: "{{ containerd_cmd.stdout }} --version"
+      register: containerd_version_raw
+      changed_when: false
+      when: containerd_cmd.rc == 0
+
+    - name: Parse containerd version
+      ansible.builtin.set_fact:
+        containerd_ver: "{{ (containerd_version_raw.stdout | default('')) | regex_search('v?([0-9]+\\.[0-9]+\\.[0-9]+)', '\\1') | first | default('0.0.0', true) | string }}"
+      when: containerd_cmd.rc == 0
+
+    - name: Show detected containerd
+      ansible.builtin.debug:
+        msg: "containerd: {{ containerd_cmd.stdout | default('未找到, 将跳过') }} (版本 {{ containerd_ver | default('N/A') }})"
+
+    - name: Ensure per-registry certs.d directories exist
+      ansible.builtin.file:
+        path: "/etc/containerd/certs.d/{{ item.registry }}"
+        state: directory
+        mode: "0755"
+      loop: "{{ containerd_registry_mirrors }}"
+      loop_control: { label: "{{ item.registry }}" }
+      when:
+        - containerd_cmd.rc == 0
+        - containerd_ver is version('1.5', '>=')
+
+
+
+    # ---- hosts.toml 方式 (containerd >= 1.5, 推荐, nerdctl 原生支持) ----
+    - name: Deploy hosts.toml mirror config (containerd >= 1.5)
+      ansible.builtin.template:
+        src: hosts.toml.j2
+        dest: "/etc/containerd/certs.d/{{ item.registry }}/hosts.toml"
+        mode: "0644"
+        backup: true
+      loop: "{{ containerd_registry_mirrors }}"
+      loop_control: { label: "{{ item.registry }}" }
+      notify: restart containerd
+      when:
+        - containerd_cmd.rc == 0
+        - containerd_ver is version('1.5', '>=')
+
+    # ---- 老版本 containerd (< 1.5) 回退: config.toml 的 registry.mirrors ----
+    - name: Fallback - configure mirrors in config.toml (containerd < 1.5)
+      ansible.builtin.blockinfile:
+        path: /etc/containerd/config.toml
+        marker: "# {mark} ANSIBLE MANAGED registry mirrors"
+        block: |
+          {% for item in containerd_registry_mirrors %}
+          [plugins."io.containerd.grpc.v1.cri".registry.mirrors."{{ item.registry }}"]
+            endpoint = ["https://{{ item.mirror }}"]
+          {% endfor %}
+      notify: restart containerd
+      when:
+        - containerd_cmd.rc == 0
+        - containerd_ver is version('1.5', '<')
+        - legacy_config_fallback | default(false)
+
+    # ---- 验证 ----
+    - name: Verify mirror by pulling hello-world
+      ansible.builtin.command: nerdctl pull --quiet hello-world
+      register: pull_test
+      changed_when: false
+      failed_when: false
+      when: containerd_cmd.rc == 0
+
+    - name: Report pull test result
+      ansible.builtin.debug:
+        msg: "hello-world 拉取{{ '成功' if (pull_test.rc | default(-1)) == 0 else '失败, 请检查节点网络或 mirror 状态' }}"
+      when: pull_test is defined
+

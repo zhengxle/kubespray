@@ -47,6 +47,7 @@ spec:
                 aibrix.ai/role: prefill
                 model.aibrix.ai/name: deepseek-v41-flash-w4a8
                 model.aibrix.ai/port: "8002"
+                model.aibrix.ai/engine: sglang
             spec:
               nodeSelector:
                 aibrix-net-type: type-b
@@ -54,6 +55,10 @@ spec:
               containers:
                 - name: sglang-prefill
                   image: 10.233.66.2:5000/ai-release/maca/sglang:0.5.21-maca.ai3.10.0.11-dsv41-torch2.10-py312-ubuntu22.04-amd64
+                  securityContext:
+                    privileged: true
+                    capabilities:
+                      add: ["IPC_LOCK"]
 
                   imagePullPolicy: IfNotPresent
                   ports:
@@ -88,7 +93,7 @@ spec:
                     - name: MXSHMEM_MEM_GRANULARITY
                       value: "1g"
                     - name: MOONCAKE_IB_DEVICE
-                      value: "mlx5_0"
+                      value: "mlx5_1"
                     - name: GLOO_SOCKET_IFNAME
                       value: "ens108f0np0"
                     - name: MCCL_SOCKET_IFNAME
@@ -219,6 +224,7 @@ spec:
                 aibrix.ai/role: decode
                 model.aibrix.ai/name: deepseek-v41-flash-w4a8
                 model.aibrix.ai/port: "8013"
+                model.aibrix.ai/engine: sglang
             spec:
               subdomain: decode-headless
               nodeSelector:
@@ -284,17 +290,17 @@ spec:
                     # - name: MXSHMEM_MEM_GRANULARITY
                     #   value: "1g"
                     - name: MOONCAKE_IB_DEVICE
-                      value: "mlx5_0"
+                      value: "mlx5_4"
                     - name: GLOO_SOCKET_IFNAME
                       value: "ens5f0np0"
                     - name: MCCL_IB_HCA
-                      value: "mlx5_0,mlx5_1"
+                      value: "mlx5_0"
                     - name: MCCL_SOCKET_IFNAME
                       value: "ens5f0np0"
                     - name: MXSHMEM_BOOTSTRAP_UID_SOCK_IFNAME
                       value: "ens5f0np0"
                     - name: MXSHMEM_HCA_LIST
-                      value: "mlx5_0,mlx5_1"
+                      value: "mlx5_0"
                     - name: SGLANG_DISAGGREGATION_BOOTSTRAP_TIMEOUT
                       value: "600"
                     - name: MC_MACA_HOST_TRANSPORT

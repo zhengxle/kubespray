@@ -1,0 +1,326 @@
+apiVersion: gateway.networking.k8s.io/v1beta1
+kind: ReferenceGrant
+metadata:
+  name: allow-aibrix-gateway-to-access-services-route
+  namespace: default
+spec:
+  from:
+  - group: gateway.networking.k8s.io
+    kind: HTTPRoute
+    namespace: aibrix-system
+  to:
+  - group: ""
+    kind: Service
+---
+
+apiVersion: orchestration.aibrix.ai/v1alpha1
+kind: RayClusterFleet
+metadata:
+  name: deepseek-r1-distill-8b
+  #namespace: aibrix-system
+  labels:
+    app.kubernetes.io/name: aibrix
+    app.kubernetes.io/managed-by: kustomize
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      model.aibrix.ai/name: deepseek-r1-distill-8b
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 25%
+      maxUnavailable: 25%
+  template:
+    metadata:
+      labels:
+        model.aibrix.ai/name: deepseek-r1-distill-8b
+      annotations:
+        ray.io/overwrite-container-cmd: "true"
+    spec:
+      rayVersion: "2.46.0"
+      headGroupSpec:
+        rayStartParams:
+          dashboard-host: "0.0.0.0"
+        template:
+          metadata:
+            labels:
+              model.aibrix.ai/name: deepseek-r1-distill-8b
+          spec:
+            nodeSelector:
+              aibrix-test: "143"
+            volumes:
+              - name: shm-volume 
+                emptyDir:
+                  medium: Memory
+                  sizeLimit: 100Gi
+              - name: mxdriver
+                hostPath:
+                  path: /opt/mxdriver 
+              - name: ib-nic
+                hostPath:
+                  path: /dev/infiniband
+              - name: mxcd-device
+                hostPath:
+                  path: /dev/mxcd
+              - name: model-hostpath
+                hostPath:
+                  path: /beegfs/m00976/model
+            containers:
+              - name: ray-head
+                image: 10.107.204.177:5000/cr.metax-tech.com/public-ai-release/maca/vllm:maca.ai2.33.1.12-torch2.6-py310-ubuntu22.04-amd64
+                #image: 10.250.132.7:5000/cr.metax-tech.com/public-ai-release/maca/vllm:maca.ai2.33.0.13-torch2.6-py310-ubuntu22.04-amd64
+                command: ["/bin/bash", "-c"]
+                args:
+                  - >
+                    ulimit -n 65536 &&
+                    source /etc/profile &&
+                    echo "=== ENV DUMP ===" &&
+                    printenv &&
+                    echo "=== PATH CHECK ===" &&
+                    which ray &&
+                    echo "[INFO] Starting Ray head node..." &&
+                    echo $KUBERAY_GEN_RAY_START_CMD &&
+                    $KUBERAY_GEN_RAY_START_CMD &
+                    echo "[SUCCESS] Ray dashboard is available!" &&
+                    sleep 50 && /opt/conda/bin/ray status && date &&
+                    /opt/conda/bin/vllm serve /models/DeepSeek-R1-Distill-Llama-8B --served-model-name "deepseek-r1-distill-8b" --max-num-batched-tokens 131072 --max-num-seqs 4096 --device cuda --trust-remote-code --enforce-eager --port 8000 --pipeline-parallel-size 2 --tensor-parallel-size 4 --distributed-executor-backend ray
+                ports:
+                  - containerPort: 6379
+                    name: gcs-server
+                  - containerPort: 8265
+                    name: dashboard
+                  - containerPort: 10001
+                    name: client                       
+                  - containerPort: 8000
+                    name: service
+                livenessProbe:
+                  httpGet:
+                    path: /metrics
+                    port: 8000
+                  initialDelaySeconds: 180
+                  periodSeconds: 60
+                securityContext:
+                  seccompProfile:
+                    type: Unconfined
+                  allowPrivilegeEscalation: true
+                  capabilities:
+                    add: ["ALL"]
+                env:
+                  - name: MACA_SMALL_PAGESIZE_ENABLE
+                    value: "1"
+                  - name: GLOO_SOCKET_IFNAME
+                    value: "eth0"
+                  - name: MCCL_SOCKET_IFNAME
+                    value: "eth0"
+                  - name: MCCL_IB_HCA
+                    value: "mlx5_bd_0,mlx5_bd_1"
+                  - name: MACA_GRAPH_LAUNCH_MODE
+                    value: "1"
+                  - name: RAY_EXPERIMENTAL_NOSET_CUDA_VISIBLE_DEVICES
+                    value: "1"
+                volumeMounts:
+                  - name: ib-nic
+                    mountPath: /dev/infiniband
+                  - name: mxdriver
+                    mountPath: /opt/mxdriver
+                  - name: shm-volume
+                    mountPath: /dev/shm
+                  - name: mxcd-device
+                    mountPath: /dev/mxcd
+                  - mountPath: /models
+                    name: model-hostpath                      
+                resources:
+                  limits:
+                    cpu: "8"
+                    metax-tech.com/gpu: 4
+                  requests:
+                    cpu: "8"
+                    metax-tech.com/gpu: 4
+              - name: aibrix-runtime
+                image: 10.107.204.177:5000/aibrix/runtime:v0.4.1
+                command:
+                  - aibrix_runtime
+                  - --port
+                  - "9080"
+                env:
+                  - name: INFERENCE_ENGINE
+                    value: vllm
+                  - name: INFERENCE_ENGINE_ENDPOINT
+                    value: http://localhost:8000
+                  - name: PYTORCH_CUDA_ALLOC_CONF
+                    value: "expandable_segments:True"
+                ports:
+                  - containerPort: 9080
+                    protocol: TCP
+                livenessProbe:
+                  httpGet:
+                    path: /healthz
+                    port: 9080
+                  initialDelaySeconds: 3
+                  periodSeconds: 2
+                readinessProbe:
+                  httpGet:
+                    path: /ready
+                    port: 9080
+                  initialDelaySeconds: 5
+                  periodSeconds: 10
+                resources:
+                  limits:
+                    cpu: "2"
+                  requests:
+                    cpu: "2"
+      workerGroupSpecs:
+        - groupName: small-group
+          replicas: 1
+          minReplicas: 1
+          maxReplicas: 3
+          rayStartParams: {}
+          template:
+            metadata:
+              labels:
+                model.aibrix.ai/name: deepseek-r1-distill-8b
+            spec:  
+              nodeSelector:
+                aibrix-test: "143"
+              volumes:
+                - name: shm-volume 
+                  emptyDir:
+                    medium: Memory
+                    sizeLimit: 100Gi
+                - name: mxdriver
+                  hostPath:
+                    path: /opt/mxdriver
+                - name: ib-nic
+                  hostPath:
+                    path: /dev/infiniband       
+                - name: mxcd-device
+                  hostPath:
+                    path: /dev/mxcd
+                - name: model-hostpath
+                  hostPath:
+                    path: /datapool/zt/model
+              containers:
+                - name: ray-worker
+                  image: 10.107.204.177:5000/cr.metax-tech.com/public-ai-release/maca/vllm:maca.ai2.33.1.12-torch2.6-py310-ubuntu22.04-amd64
+                  env:
+                    - name: MY_POD_IP
+                      valueFrom:
+                        fieldRef:
+                          fieldPath: status.podIP
+                    - name: MACA_SMALL_PAGESIZE_ENABLE 
+                      value: "1"
+                    - name: GLOO_SOCKET_IFNAME
+                      value: "eth0"
+                    - name: MCCL_SOCKET_IFNAME
+                      value: "eth0"
+                    - name: MCCL_IB_HCA
+                      value: "mlx5_0,mlx5_1"
+                    - name: RAY_EXPERIMENTAL_NOSET_CUDA_VISIBLE_DEVICES
+                      value: "1"
+                  command: [ "/bin/bash", "-c" ]
+                  securityContext:
+                    runAsGroup: 44
+                    seccompProfile:
+                      type: Unconfined
+                    allowPrivilegeEscalation: true
+                    capabilities:
+                      add: ["ALL"] 
+                  args:
+                    - >
+                      ulimit -n 65536 &&
+                      source /etc/profile &&
+                      echo "=== ENV DUMP ===" &&
+                      printenv &&
+                      echo "=== PATH CHECK ===" &&
+                      which ray &&
+                      echo "[INFO] Starting Ray worker node..." && date &&
+                      eval "$KUBERAY_GEN_RAY_START_CMD --node-ip-address=$MY_POD_IP" &&
+                      tail -f /dev/null
+                  volumeMounts:
+                    - name: mxdriver
+                      mountPath: /opt/mxdriver
+                    - name: shm-volume
+                      mountPath: /dev/shm
+                    - name: ib-nic
+                      mountPath: /dev/infiniband
+                    - name: mxcd-device
+                      mountPath: /dev/mxcd
+                    - mountPath: /models
+                      name: model-hostpath
+                  lifecycle:
+                    preStop:
+                      exec:
+                        command: [ "/bin/sh", "-c", "ray stop" ]
+                  resources:
+                    limits:
+                      cpu: "8"
+                      metax-tech.com/gpu: 4
+                    requests:
+                      cpu: "8"
+                      metax-tech.com/gpu: 4
+
+---
+
+apiVersion: v1
+kind: Service
+metadata:
+  #namespace: aibrix-system
+  name: deepseek-r1-distill-8b
+  labels:
+    model.aibrix.ai/name: deepseek-r1-distill-8b
+    prometheus-discovery: "true"
+  annotations:
+    prometheus.io/scrape: "true"
+    prometheus.io/port: "9080"
+spec:
+  selector:
+    model.aibrix.ai/name: deepseek-r1-distill-8b
+  ports:
+    - name: serve
+      port: 8000
+      protocol: TCP
+      targetPort: 8000
+    - name: http
+      port: 9080
+      protocol: TCP
+      targetPort: 9080
+---
+
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: deepseek-r1-distill-8b-router
+  namespace: aibrix-system
+spec:
+  parentRefs:
+    - group: gateway.networking.k8s.io
+      kind: Gateway
+      name: aibrix-eg
+      namespace: aibrix-system
+  rules:
+    - backendRefs:
+        - group: ""
+          kind: Service
+          name: deepseek-r1-distill-8b
+          #namespace: aibrix-system
+          namespace: default
+          port: 8000  # or 8000 if you're not using the runtime sidecar
+          weight: 1
+      matches:
+        - headers:
+            - name: model
+              type: Exact
+              value: deepseek-r1-distill-8b
+          path:
+            type: PathPrefix
+            value: /v1/completions
+        - headers:
+            - name: model
+              type: Exact
+              value: deepseek-r1-distill-8b
+          path:
+            type: PathPrefix
+            value: /v1/chat/completions
+      timeouts:
+        request: 120s

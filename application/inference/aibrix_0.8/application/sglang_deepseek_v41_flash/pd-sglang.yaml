@@ -1,0 +1,464 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: decode-headless
+spec:
+  clusterIP: None           # 关键：Headless
+  selector:
+    role: decode             # 选中所有 decode pod
+  ports:
+    - port: 8080
+      targetPort: 8080
+      protocol: TCP
+---
+apiVersion: orchestration.aibrix.ai/v1alpha1
+kind: StormService
+metadata:
+  name: deepseek-v41-flash-pd
+  namespace: default
+  labels:
+    model.aibrix.ai/name: deepseek-v41-flash-w4a8
+    model.aibrix.ai/port: "8002"
+spec:
+  replicas: 1
+  mode: Replica
+  selector:
+    matchLabels:
+      app: deepseek-v41-flash-pd
+  updateStrategy:
+    type: RollingUpdate
+    maxUnavailable: 0
+    maxSurge: 1 
+  template:
+    metadata:
+      labels:
+        app: deepseek-v41-flash-pd
+        model.aibrix.ai/name: deepseek-v41-flash-w4a8
+    spec:
+      roles:
+        # ==================== Prefill 角色（单机 8 卡，TP=8，单 Pod） ====================
+        - name: prefill
+          replicas: 1
+          stateful: false
+          template:
+            metadata:
+              labels:
+                role: prefill
+                aibrix.ai/role: prefill
+                model.aibrix.ai/name: deepseek-v41-flash-w4a8
+                model.aibrix.ai/port: "8002"
+            spec:
+              nodeSelector:
+                aibrix-net-type: type-b
+              hostNetwork: true
+              containers:
+                - name: sglang-prefill
+                  image: 10.233.66.2:5000/ai-release/maca/sglang:0.5.21-maca.ai3.10.0.11-dsv41-torch2.10-py312-ubuntu22.04-amd64
+
+                  imagePullPolicy: IfNotPresent
+                  ports:
+                    - name: http
+                      containerPort: 8002
+                      protocol: TCP
+                  env:
+                    - name: POD_IP
+                      valueFrom:
+                        fieldRef:
+                          fieldPath: status.podIP
+                    - name: CUDA_VISIBLE_DEVICES
+                      value: "0,1,2,3,4,5,6,7"
+                    - name: MACA_VISIBLE_DEVICES
+                      value: "0,1,2,3,4,5,6,7"
+                    - name: MODEL_PATH
+                      value: "/models/DeepSeek-V4___1-Flash-1017-W4A8/"
+                    - name: PATH
+                      value: "/opt/conda/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+                    - name: MACA_PATH
+                      value: "/opt/maca"
+                    - name: MACA_CLANG_PATH
+                      value: "/opt/maca/mxgpu_llvm/bin"
+                    - name: MXSHMEM_LIB_PATH
+                      value: "/opt/maca/mxshmem"
+                    - name: LD_LIBRARY_PATH
+                      value: "/opt/maca/tools/cu-bridge/lib:/opt/maca/mxshmem/lib:/opt/maca/mxgdrcopy/lib/:/opt/maca/lib:/opt/maca/ompi/lib:/opt/maca/mxgpu_llvm/lib"
+                    - name: NVSHMEM_DISABLE_CUDA_VMM
+                      value: "1"
+                    - name: NVSHMEM_SYMMETRIC_SIZE
+                      value: "221225472"
+                    - name: MXSHMEM_MEM_GRANULARITY
+                      value: "1g"
+                    - name: MOONCAKE_IB_DEVICE
+                      value: "mlx5_0"
+                    - name: GLOO_SOCKET_IFNAME
+                      value: "ens108f0np0"
+                    - name: MCCL_SOCKET_IFNAME
+                      value: "ens108f0np0"
+                    - name: MXSHMEM_BOOTSTRAP_UID_SOCK_IFNAME
+                      value: "ens108f0np0"
+                    - name: MCCL_IB_HCA
+                      value: "mlx5_0"
+                    - name: SGLANG_DISAGGREGATION_BOOTSTRAP_TIMEOUT
+                      value: "600"
+                    - name: MACA_SMALL_PAGESIZE_ENABLE
+                      value: "1"
+                    - name: TRITON_ENABLE_MACA_OPT_MOVE_DOT_OPERANDS_OUT_LOOP
+                      value: "1"
+                    - name: TRITON_ENABLE_MACA_CHAIN_DOT_OPT
+                      value: "1"
+                    - name: PYTORCH_ENABLE_PG_HIGH_PRIORITY_STREAM
+                      value: "1"
+                    - name: MACA_QUEUE_SCHEDULE_POLICY
+                      value: "1"
+                    - name: TORCH_CUDA_ARCH_LIST
+                      value: "8.0 8.6+PTX"
+                    - name: MC_MACA_HOST_TRANSPORT
+                      value: "1"
+                    - name: SGLANG_DSV4_INDEX_CACHE_TYPE
+                      value: "int8"
+                    - name: SGLANG_ENABLE_DSV41_ENGRAM_HOST_TABLE
+                      value: "true"
+                    - name: SGLANG_DSV41_ENGRAM_HOST_TABLE_LAYOUT
+                      value: "per_rank"
+                    - name: SGLANG_SKIP_SGL_KERNEL_VERSION_CHECK
+                      value: "1"
+                    - name: SGLANG_DSPARK_SEPARATE_EMBED_AND_LMHEAD
+                      value: "1"
+                    - name: MXSHMEM_IB_DISABLE_DMABUF
+                      value: "1"
+                    - name: SGLANG_ENABLE_JIT_DEEPGEMM
+                      value: "1"
+                    - name: SGLANG_DSV4_PD_SWA_BUDGET_FIX
+                      value: "1"
+                    - name: MACA_EXT_DIRECT_DISPATCH
+                      value: "0"
+                    - name: MX_ENABLE_FUSE_MHC_PRE
+                      value: "1"
+                    - name: MX_ENABLE_FUSE_SILUMUL_QUANT
+                      value: "1"
+                    - name: MX_ENABLE_FUSE_RMSNORM_QUANT_PREFILL
+                      value: "1"
+                  command: ["/bin/bash", "-c"]
+                  args:
+                    - |
+                      set -euo pipefail
+                      /opt/conda/bin/pip3 install ninja
+                      LOG_DIR="/var/log/sglang/prefill_$(date '+%Y%m%d_%H%M%S')_$$"
+                      mkdir -p "$LOG_DIR"
+                      echo "Logs: $LOG_DIR"
+                      /opt/conda/bin/python3 -m sglang.launch_server \
+                        --model-path="${MODEL_PATH}" \
+                        --host=0.0.0.0 \
+                        --port=8002 \
+                        --dist-init-addr="${POD_IP}:1099" \
+                        --nnodes=1 \
+                        --node-rank=0 \
+                        --trust-remote-code \
+                        --disable-radix-cache \
+                        --disable-chunked-prefix-cache \
+                        --enable-decoder-swa-bounded-replay \
+                        --mem-fraction-static=0.8 \
+                        --log-level=info \
+                        --kv-cache-dtype=int8 \
+                        --soft-watchdog-timeout=3600 \
+                        --watchdog-timeout=3600 \
+                        --max-running-requests=32 \
+                        --chunked-prefill-size=32768 \
+                        --tp-size=8 \
+                        --pp-size=1 \
+                        --dp-size=1 \
+                        --disable-overlap-schedule \
+                        --disable-shared-experts-fusion \
+                        --cuda-graph-backend-prefill=disabled \
+                        --enable-prefill-cp \
+                        --cp-strategy=interleave \
+                        --speculative-algorithm=DSPARK \
+                        --disaggregation-mode=prefill \
+                        --disaggregation-ib-device="${MOONCAKE_IB_DEVICE}" \
+                        2>&1 | tee "${LOG_DIR}/prefill_0.log"
+                  resources:
+                    limits:
+                      metax-tech.com/gpu: "8"
+                      memory: "512Gi"
+                    requests:
+                      metax-tech.com/gpu: "8"
+                      memory: "512Gi"
+                  volumeMounts:
+                    - name: model-storage
+                      mountPath: /models
+                    - name: dshm
+                      mountPath: /dev/shm
+                    - name: log-storage
+                      mountPath: /var/log/sglang
+                    - name: infiniband
+                      mountPath: /dev/infiniband
+              volumes:
+                - name: model-storage
+                  hostPath:
+                    path: /beegfs/public_models
+                    type: Directory
+                - name: dshm
+                  emptyDir:
+                    medium: Memory
+                    sizeLimit: 128Gi
+                - name: log-storage
+                  emptyDir: {}
+                - name: infiniband
+                  hostPath:
+                    path: /dev/infiniband
+                    type: Directory
+
+        # ==================== Decode 角色（2 Pod x 8 卡 = 16 卡，TP=16 / DP=16） ====================
+        - name: decode
+          replicas: 1
+          podGroupSize: 2
+          stateful: true
+          template:
+            metadata:
+              labels:
+                role: decode
+                aibrix.ai/role: decode
+                model.aibrix.ai/name: deepseek-v41-flash-w4a8
+                model.aibrix.ai/port: "8013"
+            spec:
+              subdomain: decode-headless
+              nodeSelector:
+                aibrix-net-type: type-a
+              hostNetwork: true
+              containers:
+                - name: sglang-decode
+                  image: 10.233.66.2:5000/ai-release/maca/sglang:0.5.21-maca.ai3.10.0.11-dsv41-torch2.10-py312-ubuntu22.04-amd64
+                  securityContext:
+                    privileged: true
+                    capabilities:
+                      add: ["IPC_LOCK"]
+
+                  imagePullPolicy: IfNotPresent
+                  ports:
+                    - name: http
+                      containerPort: 8013
+                      protocol: TCP
+                  env:
+                    - name: POD_NAME
+                      valueFrom:
+                        fieldRef:
+                          fieldPath: metadata.name
+                    - name: POD_NAMESPACE
+                      valueFrom:
+                        fieldRef:
+                          fieldPath: metadata.namespace
+                    - name: POD_IP
+                      valueFrom:
+                        fieldRef:
+                          fieldPath: status.podIP
+                    # 若集群未开启 Headless DNS 或未使用 hostNetwork，可改为固定 rank 0 节点 IP（如 172.16.130.92）
+                    - name: DIST_MASTER_HOST
+                      value: ""
+                    - name: DECODE_HEADLESS_SVC
+                      value: "decode-headless" 
+                    - name: CUDA_VISIBLE_DEVICES
+                      value: "0,1,2,3,4,5,6,7"
+                    - name: MACA_VISIBLE_DEVICES
+                      value: "0,1,2,3,4,5,6,7"
+                    - name: PATH
+                      value: "/opt/conda/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+                    - name: MODEL_PATH
+                      value: "/models/DeepSeek-V4___1-Flash-1017-W4A8/"
+                    - name: MACA_PATH
+                      value: "/opt/maca"
+                    - name: MACA_CLANG_PATH
+                      value: "/opt/maca/mxgpu_llvm/bin"
+                    - name: MXSHMEM_LIB_PATH
+                      value: "/opt/maca/mxshmem"
+                    - name: LD_LIBRARY_PATH
+                      value: "/opt/maca/tools/cu-bridge/lib:/opt/maca/mxshmem/lib:/opt/maca/mxgdrcopy/lib/:/opt/maca/lib:/opt/maca/ompi/lib:/opt/maca/mxgpu_llvm/lib"
+                    - name: MXSHMEM_DISABLE_CUDA_VMM
+                      value: "1"
+                    - name: MXSHMEM_PATH
+                      value: "/opt/maca"
+                    - name: MXSHMEM_SYMMETRIC_SIZE
+                      value: "3g"
+                    - name: MXSHMEM_IB_ENABLE_IBGDA
+                      value: "1"
+                    - name: MXSHMEM_IB_GID_INDEX
+                      value: "3"
+                    # - name: MXSHMEM_MEM_GRANULARITY
+                    #   value: "1g"
+                    - name: MOONCAKE_IB_DEVICE
+                      value: "mlx5_0"
+                    - name: GLOO_SOCKET_IFNAME
+                      value: "ens5f0np0"
+                    - name: MCCL_IB_HCA
+                      value: "mlx5_0,mlx5_1"
+                    - name: MCCL_SOCKET_IFNAME
+                      value: "ens5f0np0"
+                    - name: MXSHMEM_BOOTSTRAP_UID_SOCK_IFNAME
+                      value: "ens5f0np0"
+                    - name: MXSHMEM_HCA_LIST
+                      value: "mlx5_0,mlx5_1"
+                    - name: SGLANG_DISAGGREGATION_BOOTSTRAP_TIMEOUT
+                      value: "600"
+                    - name: MC_MACA_HOST_TRANSPORT
+                      value: "1"
+                    - name: SGLANG_DSV4_INDEX_CACHE_TYPE
+                      value: "int8"
+                    - name: SGLANG_ENABLE_DSV41_ENGRAM_HOST_TABLE
+                      value: "true"
+                    - name: SGLANG_DSV41_ENGRAM_HOST_TABLE_LAYOUT
+                      value: "per_rank"
+                    - name: SGLANG_SKIP_SGL_KERNEL_VERSION_CHECK
+                      value: "1"
+                    - name: SGLANG_DSPARK_SEPARATE_EMBED_AND_LMHEAD
+                      value: "1"
+                    - name: MXSHMEM_IB_DISABLE_DMABUF
+                      value: "1"
+                    - name: SGLANG_ENABLE_JIT_DEEPGEMM
+                      value: "1"
+                    - name: SGLANG_DSV4_PD_SWA_BUDGET_FIX
+                      value: "1"
+                    - name: DEEPEP_MORE_EXPERTS
+                      value: "1"
+                    - name: SGLANG_DEEPEP_BF16_DISPATCH
+                      value: "1"
+                    - name: SGLANG_JIT_DEEPGEMM_PRECOMPILE
+                      value: "0"
+                    - name: SGLANG_DSPARK_NUM_PHYSICAL_EXPERTS
+                      value: "384"
+                    - name: SGLANG_DEEPEP_MAX_NUM_EXPERTS
+                      value: "384"
+                    - name: MX_ENABLE_FUSE_MHC_PRE
+                      value: "1"
+                    - name: MX_ENABLE_FUSE_SILUMUL_QUANT
+                      value: "1"
+                    - name: MX_ENABLE_FUSE_RMSNORM_QUANT
+                      value: "1"
+                    - name: MX_ENABLE_SBO_OVERLAP_DISPATCH
+                      value: "1"
+                    - name: MACA_EXT_DIRECT_DISPATCH
+                      value: "0"
+                  # command: ["/bin/bash", "-c", "sleep infinity"]
+                  command: ["/bin/bash", "-c"]
+                  args:
+                    - |
+                      set -euo pipefail
+                      /opt/conda/bin/pip3 install ninja
+                      POD_IDX="${POD_NAME##*-}"
+                      REST_AFTER_POD="${POD_NAME%-*}"
+                      GROUP_IDX="${REST_AFTER_POD##*-}"
+                      BASE_NAME="${REST_AFTER_POD%-*}"
+                      if ! [[ "$POD_IDX" =~ ^[0-9]+$ ]]; then
+                        POD_IDX=0
+                      fi
+                      if ! [[ "$GROUP_IDX" =~ ^[0-9]+$ ]]; then
+                        GROUP_IDX=0
+                      fi
+                      NODE_RANK="$POD_IDX"
+
+                      TARGET_RANK0_NAME="${BASE_NAME}-${GROUP_IDX}-0"
+
+                      get_rank0_ip() {
+                        local target_name="$1"
+                        local ns="default"
+                        local cluster_domain="cluster.local"  
+                        TARGET_NAME="$target_name" NAMESPACE="$ns" CLUSTER_DOMAIN="$cluster_domain" \
+                        /opt/conda/bin/python3 -c '
+                      import sys, os, socket
+                      dns_name = (
+                          os.environ["TARGET_NAME"] + ".deepseek-v41-flash-pd."
+                          + os.environ["NAMESPACE"] + ".svc."
+                          + os.environ["CLUSTER_DOMAIN"]
+                      )
+                      try:
+                          result = socket.getaddrinfo(dns_name, None, socket.AF_INET)[0][4][0]
+                          print(result)
+                      except Exception as e:
+                          print(f"解析失败: {e}", file=sys.stderr)
+                      '
+                      }
+
+                      if [[ "$NODE_RANK" == "0" ]]; then
+                        DIST_ADDR_HOST="${POD_IP}"
+                      else
+                        echo "Waiting for ${TARGET_RANK0_NAME} pod IP ..."
+                        DIST_ADDR_HOST=""
+                        for _ in $(seq 1 180); do
+                          DIST_ADDR_HOST="$(get_rank0_ip "$TARGET_RANK0_NAME")"
+                          if [[ -n "$DIST_ADDR_HOST" ]]; then
+                            break
+                          fi
+                          sleep 2
+                        done
+                        if [[ -z "$DIST_ADDR_HOST" ]]; then
+                          echo "ERROR: Failed to discover rank 0 Pod IP within timeout" >&2
+                          exit 1
+                        fi
+                      fi
+
+                      DIST_INIT_ADDR="${DIST_ADDR_HOST}:1099"
+
+                      LOG_DIR="/var/log/sglang/decode_$(date '+%Y%m%d_%H%M%S')_$$"
+                      mkdir -p "$LOG_DIR"
+                      echo "POD_NAME=${POD_NAME}, NODE_RANK=${NODE_RANK}, DIST_INIT_ADDR=${DIST_INIT_ADDR}, Logs=${LOG_DIR}"
+
+                      /opt/conda/bin/python3 -m sglang.launch_server \
+                        --model-path="${MODEL_PATH}" \
+                        --host=0.0.0.0 \
+                        --port=8013 \
+                        --dist-init-addr="${DIST_INIT_ADDR}" \
+                        --nnodes=2 \
+                        --node-rank="${NODE_RANK}" \
+                        --trust-remote-code \
+                        --disable-radix-cache \
+                        --disable-chunked-prefix-cache \
+                        --mem-fraction-static=0.65 \
+                        --log-level=info \
+                        --kv-cache-dtype=int8 \
+                        --soft-watchdog-timeout=3600 \
+                        --watchdog-timeout=3600 \
+                        --max-running-requests=128 \
+                        --cuda-graph-max-bs-decode=128 \
+                        --chunked-prefill-size=32768 \
+                        --tp-size=16 \
+                        --dp-size=16 \
+                        --cuda-graph-backend-prefill=disabled \
+                        --enable-dp-lm-head \
+                        --disable-overlap-schedule \
+                        --enable-dp-attention \
+                        --moe-a2a-backend=deepep \
+                        --deepep-mode=low_latency \
+                        --moe-runner-backend=deep_gemm \
+                        --moe-dense-tp-size=1 \
+                        --speculative-algorithm=DSPARK \
+                        --disaggregation-mode=decode \
+                        --disaggregation-ib-device="${MOONCAKE_IB_DEVICE}" \
+                        2>&1 | tee "${LOG_DIR}/decode_${NODE_RANK}.log"
+                  resources:
+                    limits:
+                      metax-tech.com/gpu: "8"
+                      memory: "512Gi"
+                    requests:
+                      metax-tech.com/gpu: "8"
+                      memory: "512Gi"
+                  volumeMounts:
+                    - name: model-storage
+                      mountPath: /models
+                    - name: dshm
+                      mountPath: /dev/shm
+                    - name: log-storage
+                      mountPath: /var/log/sglang
+                    - name: infiniband
+                      mountPath: /dev/infiniband
+              volumes:
+                - name: model-storage
+                  hostPath:
+                    path: /beegfs/public_models/
+                    type: Directory
+                - name: dshm
+                  emptyDir:
+                    medium: Memory
+                    sizeLimit: 128Gi
+                - name: log-storage
+                  emptyDir: {}
+                - name: infiniband
+                  hostPath:
+                    path: /dev/infiniband
+                    type: Directory

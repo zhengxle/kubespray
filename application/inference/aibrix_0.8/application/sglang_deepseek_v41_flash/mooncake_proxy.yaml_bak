@@ -1,0 +1,309 @@
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: mooncakeserver-entrypoint
+data:
+  entrypoint.sh: |
+    #!/usr/bin/env bash
+    set -euo pipefail
+
+    /opt/conda/bin/mooncake_http_metadata_server --port 30800 &
+    metadata_pid=$!
+
+    /opt/conda/bin/mooncake_master --port 50001 &
+    master_pid=$!
+
+    wait -n
+    status=$?
+    kill "$metadata_pid" "$master_pid" 2>/dev/null || true
+    exit "$status"
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: disagg-proxy-server-py
+data:
+  disagg_proxy_server.py: |
+    # SPDX-License-Identifier: Apache-2.0
+    # 适配 SGLang 原生 PD 分离的多实例/多机 Decode 组代理模板
+    # 请根据镜像内 sglang disaggregation 实际交互协议核对路由/bootstrap 细节
+
+    import argparse
+    import itertools
+    import os
+    import time
+    import uuid
+    from contextlib import asynccontextmanager
+
+    import httpx
+    import numpy as np
+    from fastapi import FastAPI, Request
+    from fastapi.responses import StreamingResponse
+
+
+    class RoundRobinPicker:
+        def __init__(self, items):
+            self.items = items
+            self._cycle = itertools.cycle(range(len(items))) if items else None
+
+        def next(self):
+            if not self._cycle:
+                raise RuntimeError("No backend nodes configured")
+            idx = next(self._cycle)
+            return idx, self.items[idx]
+
+
+    @asynccontextmanager
+    async def lifespan(app: FastAPI):
+        app.state.prefill_clients = []
+        app.state.decode_clients = []
+
+        for host in global_args.prefiller_hosts:
+            base_url = f"http://{host}:{global_args.prefiller_port}"
+            app.state.prefill_clients.append(
+                httpx.AsyncClient(timeout=None, base_url=base_url)
+            )
+
+        # 注意：双机 TP16/DP16 的 Decode 组（如 decode-0.decode、decode-2.decode）
+        # 作为逻辑 Decode 实例传入 --decoder-hosts
+        for host in global_args.decoder_hosts:
+            base_url = f"http://{host}:{global_args.decoder_port}"
+            app.state.decode_clients.append(
+                httpx.AsyncClient(timeout=None, base_url=base_url)
+            )
+
+        app.state.p_picker = RoundRobinPicker(app.state.prefill_clients)
+        app.state.d_picker = RoundRobinPicker(app.state.decode_clients)
+
+        yield
+
+        for client in app.state.prefill_clients:
+            await client.aclose()
+        for client in app.state.decode_clients:
+            await client.aclose()
+
+
+    app = FastAPI(lifespan=lifespan)
+
+
+    class StatsCalculator:
+        def __init__(self):
+            self._stats = []
+            self._last_log_time = time.time()
+
+        def add(self, value):
+            self._stats.append(value)
+            if time.time() - self._last_log_time > 5:
+                self._log_stats()
+                self._last_log_time = time.time()
+
+        def _log_stats(self):
+            if not self._stats:
+                return
+            np_arr = np.array(self._stats)
+            output_str = (
+                f"\nNum requests: {len(self._stats)}"
+                + "\nPrefill stage elapsed (ms):"
+                + f"\n - Average (ms): {np.mean(np_arr) * 1000:.2f}"
+                + f"\n - Median (ms): {np.median(np_arr) * 1000:.2f}"
+                + f"\n - 99th Percentile (ms): {np.percentile(np_arr, 99) * 1000:.2f}\n"
+            )
+            print("===============================", output_str, "===============================")
+
+
+    stats_calculator = StatsCalculator()
+
+
+    def parse_args():
+        parser = argparse.ArgumentParser()
+        parser.add_argument("--port", type=int, default=38000)
+        parser.add_argument("--host", type=str, default="0.0.0.0")
+        parser.add_argument("--prefiller-hosts", type=str, required=True)
+        parser.add_argument("--prefiller-port", type=int, default=8002)
+        parser.add_argument("--decoder-hosts", type=str, required=True)
+        parser.add_argument("--decoder-port", type=int, default=8003)
+        parser.add_argument("--mooncake-metadata-url", type=str, default="")
+        parser.add_argument("--mooncake-master-addr", type=str, default="")
+        args = parser.parse_args()
+
+        args.prefiller_hosts = [x.strip() for x in args.prefiller_hosts.split(",") if x.strip()]
+        args.decoder_hosts = [x.strip() for x in args.decoder_hosts.split(",") if x.strip()]
+        return args
+
+
+    def build_headers(req_id: str) -> dict:
+        headers = {"X-Request-Id": req_id}
+        api_key = os.environ.get("OPENAI_API_KEY")
+        if api_key:
+            headers["Authorization"] = f"Bearer {api_key}"
+        return headers
+
+
+    async def run_prefill(p_client: httpx.AsyncClient, path: str, req_id: str, req_data: dict):
+        # SGLang PD 模式下，Prefill 侧通常只需完成 prefill（max_tokens=1、非流式）
+        # 具体 disaggregation 字段请与当前 sglang 0.5.21 disaggregation 路由实现对齐
+        p_payload = dict(req_data)
+        p_payload["stream"] = False
+        p_payload.pop("stream_options", None)
+        p_payload["max_tokens"] = 1
+        p_payload.pop("max_completion_tokens", None)
+
+        resp = await p_client.post(path, json=p_payload, headers=build_headers(req_id))
+        resp.raise_for_status()
+        return resp
+
+
+    async def stream_decode(d_client: httpx.AsyncClient, path: str, req_id: str, req_data: dict):
+        d_payload = dict(req_data)
+        async with d_client.stream("POST", path, json=d_payload, headers=build_headers(req_id)) as resp:
+            resp.raise_for_status()
+            async for chunk in resp.aiter_bytes():
+                yield chunk
+
+
+    async def forward_request(request: Request, path: str):
+        st = time.time()
+        req_id = str(uuid.uuid4())
+        req_data = await request.json()
+
+        p_idx, p_client = app.state.p_picker.next()
+        d_idx, d_client = app.state.d_picker.next()
+        print(
+            f"[{req_id}] prefill -> {global_args.prefiller_hosts[p_idx]}:{global_args.prefiller_port} | "
+            f"decode -> {global_args.decoder_hosts[d_idx]}:{global_args.decoder_port}"
+        )
+
+        await run_prefill(p_client, path, req_id, req_data)
+        stats_calculator.add(time.time() - st)
+
+        return StreamingResponse(
+            stream_decode(d_client, path, req_id, req_data),
+            media_type="text/event-stream",
+        )
+
+
+    @app.post("/v1/completions")
+    async def handle_completions(request: Request):
+        return await forward_request(request, "/v1/completions")
+
+
+    @app.post("/v1/chat/completions")
+    async def handle_chat_completions(request: Request):
+        return await forward_request(request, "/v1/chat/completions")
+
+
+    if __name__ == "__main__":
+        global global_args
+        global_args = parse_args()
+
+        import uvicorn
+        uvicorn.run(app, host=global_args.host, port=global_args.port)
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: disagg-proxy-router
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: disagg-proxy-router
+  template:
+    metadata:
+      labels:
+        app: disagg-proxy-router
+        model.aibrix.ai/name: deepseek-v4-flash
+        model.aibrix.ai/port: "38000"
+        model.aibrix.ai/engine: sglang
+    spec:
+      terminationGracePeriodSeconds: 30
+      containers:
+        - name: disagg-proxy
+          image: 10.233.66.2:5000/ai-release/maca/sglang:0.5.21-maca.ai3.10.0.11-dsv41-torch2.10-py312-ubuntu22.04-amd64
+          command: ["/bin/bash", "-lc"]
+          args:
+            - |
+              exec /opt/conda/bin/python3 /scripts/disagg_proxy_server.py \
+                --host 0.0.0.0 \
+                --port 38000 \
+                --prefiller-hosts prefill-0.prefill,prefill-1.prefill,prefill-2.prefill \
+                --prefiller-port 8002 \
+                --decoder-hosts decode-0.decode,decode-2.decode \
+                --decoder-port 8003 \
+                --mooncake-metadata-url http://127.0.0.1:30800 \
+                --mooncake-master-addr 127.0.0.1:50001
+          ports:
+            - name: http
+              containerPort: 38000
+          volumeMounts:
+            - name: proxy-script
+              mountPath: /scripts
+              readOnly: true
+          readinessProbe:
+            tcpSocket:
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          livenessProbe:
+            tcpSocket:
+              port: http
+            initialDelaySeconds: 15
+            periodSeconds: 20
+
+        - name: mooncake-server
+          image: 10.233.66.2:5000/public-ai-release/maca/vllm-metax:0.28.0-maca.ai3.8.2.401-torch2.10-py312-ubuntu22.04-amd64
+          command: ["/bin/bash", "/scripts/entrypoint.sh"]
+          ports:
+            - name: metadata
+              containerPort: 30800
+            - name: master
+              containerPort: 50001
+          volumeMounts:
+            - name: mooncake-entrypoint
+              mountPath: /scripts
+              readOnly: true
+          readinessProbe:
+            tcpSocket:
+              port: metadata
+            initialDelaySeconds: 5
+            periodSeconds: 10
+      volumes:
+        - name: proxy-script
+          configMap:
+            name: disagg-proxy-server-py
+            defaultMode: 0444
+        - name: mooncake-entrypoint
+          configMap:
+            name: mooncakeserver-entrypoint
+            defaultMode: 0555
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: mooncake-server
+spec:
+  selector:
+    app: disagg-proxy-router
+  ports:
+    - name: metadata
+      port: 30800
+      targetPort: metadata
+      protocol: TCP
+    - name: master
+      port: 50001
+      targetPort: master
+      protocol: TCP
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: deepseek-service
+spec:
+  selector:
+    app: disagg-proxy-router
+  ports:
+    - name: http
+      port: 38000
+      targetPort: http
+      protocol: TCP

@@ -1,0 +1,133 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: sglang-pd-router
+  namespace: default
+  labels:
+    app: sglang-pd-router
+    model.aibrix.ai/name: deepseek-v41-flash-w4a8
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: sglang-pd-router
+  template:
+    metadata:
+      labels:
+        app: sglang-pd-router
+        model.aibrix.ai/name: deepseek-v41-flash-w4a8
+    spec:
+      containers:
+        - name: sglang-router
+          # 请替换为包含 sglang_router 的镜像
+          image: <YOUR_SGLANG_ROUTER_IMAGE>:<TAG>
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: http
+              containerPort: 30000
+              protocol: TCP
+          env:
+            - name: GLOO_SOCKET_IFNAME
+              value: "eno0"
+            - name: MCCL_SOCKET_IFNAME
+              value: "eno0"
+            - name: ROUTER_HOST
+              value: "0.0.0.0"
+            - name: ROUTER_PORT
+              value: "30000"
+            - name: POLICY_ARGS
+              value: "--policy cache_aware"
+            # Prefill 地址列表（支持多组，每组格式: "http://<host>:<port> <bootstrap_port>"，用分号 ; 分隔）
+            # 单 Prefill 示例: "http://deepseek-v41-flash-pd-prefill-0.default.svc.cluster.local:8002 8998"
+            - name: PREFILL_ADDRS
+              value: "http://172.16.130.91:8002 8998"
+            # Decode 地址（格式: "http://<host>:<port>"）
+            - name: DECODE_ADDRS
+              value: "http://172.16.130.92:8003"
+          command: ["/bin/bash", "-c"]
+          args:
+            - |
+              set -euo pipefail
+              LOG_DIR="/var/log/sglang/router_$(date '+%Y%m%d_%H%M%S')_$$"
+              mkdir -p "$LOG_DIR"
+              echo "Logs: $LOG_DIR"
+
+              PREFILL_FLAGS=()
+              IFS=';' read -ra P_LIST <<< "${PREFILL_ADDRS}"
+              for item in "${P_LIST[@]}"; do
+                trimmed="$(echo "$item" | xargs)"
+                if [[ -n "$trimmed" ]]; then
+                  # 按空格拆分 <url> [bootstrap_port]
+                  read -r p_url p_boot <<< "$trimmed"
+                  if [[ -n "${p_boot:-}" ]]; then
+                    PREFILL_FLAGS+=(--prefill "$p_url" "$p_boot")
+                  else
+                    PREFILL_FLAGS+=(--prefill "$p_url")
+                  fi
+                fi
+              done
+
+              DECODE_FLAGS=()
+              IFS=';' read -ra D_LIST <<< "${DECODE_ADDRS}"
+              for item in "${D_LIST[@]}"; do
+                trimmed="$(echo "$item" | xargs)"
+                if [[ -n "$trimmed" ]]; then
+                  DECODE_FLAGS+=(--decode "$trimmed")
+                fi
+              done
+
+              if [[ ${#PREFILL_FLAGS[@]} -eq 0 || ${#DECODE_FLAGS[@]} -eq 0 ]]; then
+                echo "ERROR: PREFILL_ADDRS and DECODE_ADDRS must not be empty" >&2
+                exit 1
+              fi
+
+              python3 -m sglang_router.launch_router \
+                --pd-disaggregation \
+                "${PREFILL_FLAGS[@]}" \
+                "${DECODE_FLAGS[@]}" \
+                --host "${ROUTER_HOST}" \
+                --port "${ROUTER_PORT}" \
+                ${POLICY_ARGS} \
+                --log-level info \
+                2>&1 | tee "${LOG_DIR}/router.log"
+          readinessProbe:
+            tcpSocket:
+              port: 30000
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          livenessProbe:
+            tcpSocket:
+              port: 30000
+            initialDelaySeconds: 15
+            periodSeconds: 20
+          resources:
+            limits:
+              cpu: "8"
+              memory: "16Gi"
+            requests:
+              cpu: "4"
+              memory: "8Gi"
+          volumeMounts:
+            - name: log-storage
+              mountPath: /var/log/sglang
+      volumes:
+        - name: log-storage
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: sglang-pd-router
+  namespace: default
+  labels:
+    app: sglang-pd-router
+    model.aibrix.ai/name: deepseek-v41-flash-w4a8
+spec:
+  type: ClusterIP
+  selector:
+    app: sglang-pd-router
+  ports:
+    - name: http
+      port: 30000
+      targetPort: 30000
+      protocol: TCP

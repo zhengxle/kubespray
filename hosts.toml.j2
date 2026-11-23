@@ -1,0 +1,8 @@
+# Managed by Ansible
+# containerd hosts.toml (certs.d) - nerdctl & Kubernetes 共用
+# 参考: https://github.com/containerd/containerd/blob/main/docs/hosts.md
+
+server = "https://{{ item.registry }}"
+
+[host."https://{{ item.mirror }}"]
+  capabilities = ["pull", "resolve"]

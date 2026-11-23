@@ -1,0 +1,29 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: prefill-service
+  namespace: default
+spec:
+  selector:
+    role: prefill
+    storm-service-name: deepseek-v41-flash-pd
+  ports:
+    - name: http
+      protocol: TCP
+      port: 38100
+      targetPort: 8002
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: decode-service
+  namespace: default
+spec:
+  selector:
+    role: decode
+    storm-service-name: deepseek-v41-flash-pd
+  ports:
+    - name: http
+      protocol: TCP
+      port: 38200
+      targetPort: 8013

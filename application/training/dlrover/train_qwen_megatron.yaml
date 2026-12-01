@@ -1,0 +1,62 @@
+apiVersion: elastic.iml.github.io/v1alpha1
+kind: ElasticJob
+metadata:
+  name: pretrain-qwen38-27b
+  namespace: dlrover
+spec:
+  distributionStrategy: AllreduceStrategy
+  optimizeMode: single-job
+  replicaSpecs:
+    worker:
+      replicas: 2
+      template:
+        spec:
+          restartPolicy: Never
+          hostNetwork: true  # 与主机共享网络
+          hostIPC: true
+          hostPID: false
+          dnsPolicy: ClusterFirstWithHostNet
+          nodeSelector:
+            aibrix-net-type: "type-a"
+          containers:
+          - name: main
+            image: 10.233.66.2:5000/public-ai-release/maca/megatron-lm:0.17.0-maca.ai3.7.0.9-torch2.8-py310-ubuntu22.04-amd64
+            imagePullPolicy: IfNotPresent
+            env:
+            #- name: PYTHONPATH
+            #  value: "/opt/conda"
+            - name: MACA_PATH
+              value: "/opt/maca"
+
+            command:
+            - /bin/bash
+            - -c
+            #- sleep 3600
+            - /external/pretrain_qwen3.8_27B_16gpu.sh
+            resources:
+              limits:
+                metax-tech.com/gpu: 8
+                cpu: 32
+                memory: "1024Gi"
+              requests:
+                cpu: 32
+                memory: "1024Gi"
+                metax-tech.com/gpu: 8
+            securityContext:
+              privileged: true    # 相当于 docker 的 --privileged
+            volumeMounts:
+            - name: shm-volume
+              mountPath: /dev/shm
+            - name: dataset
+              mountPath: /external
+
+          volumes:
+          - name: shm-volume
+            emptyDir:
+              medium: "Memory"
+              sizeLimit: "1024Gi"
+          - name: dataset
+            hostPath:
+              path: /beegfs/m00976/
+              type: Directory
+

@@ -40,13 +40,10 @@ def main():
 
     # --- 2. 各角色凭证配置 ---
     master_user = os.environ.get('MASTER_USER', 'ubuntu')
-    master_pass = os.environ.get('MASTER_PASS', 'Master@123.')
 
     etcd_user = os.environ.get('ETCD_USER', 'ubuntu')
-    etcd_pass = os.environ.get('ETCD_PASS', 'Etcd@123.')
 
     worker_user = os.environ.get('WORKER_USER', 'ubuntu')
-    worker_pass = os.environ.get('WORKER_PASS', 'Server@123.')
 
     config_file = os.environ.get('CONFIG_FILE', './hosts.yml')
     config_dir = os.path.dirname(config_file)
@@ -59,8 +56,6 @@ def main():
     lines.append("all:")
     lines.append("  vars:")
     lines.append(f"    ansible_user: {worker_user}")
-    lines.append(f"    ansible_password: '{worker_pass}'")
-    lines.append(f"    ansible_become_password: '{worker_pass}'")
     lines.append("  children:")
 
     lines.append("    calico_rr:")
@@ -99,8 +94,6 @@ def main():
         lines.append(f"      ip: {master_ips[i-1]}")
         lines.append(f"      access_ip: {master_ips[i-1]}")
         lines.append(f"      ansible_user: {master_user}")
-        lines.append(f"      ansible_password: '{master_pass}'")
-        lines.append(f"      ansible_become_password: '{master_pass}'")
 
     # 第二步：写入 ETCD 节点信息（IP 留空占位）
     for i in range(1, len(etcd_ips) + 1):
@@ -109,8 +102,6 @@ def main():
         lines.append(f"      ip: {etcd_ips[i-1]}")
         lines.append(f"      access_ip: {etcd_ips[i-1]}")
         lines.append(f"      ansible_user: {etcd_user}")
-        lines.append(f"      ansible_password: '{etcd_pass}'")
-        lines.append(f"      ansible_become_password: '{etcd_pass}'")
 
     # 第三步：写入 Worker 节点信息 (继承全局默认凭证)
     for i, ip in enumerate(worker_ips, start=1):
